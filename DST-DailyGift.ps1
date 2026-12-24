@@ -43,8 +43,8 @@ function Test-KleiHealth {
     try {
         $r = Invoke-WebRequest -Uri 'https://login.kleientertainment.com/HealthCheck' -UseBasicParsing -TimeoutSec 15
         $body = [string]$r.Content
-        if ($r.StatusCode -eq 200 -and $body -match '(?i)OK') {
-            Write-RunLog 'Klei HealthCheck 正常。' 'OK'
+        if ($r.StatusCode -eq 200) {
+            Write-RunLog 'Klei HealthCheck 可访问，登录状态以游戏日志为准。' 'OK'
             return $true
         }
         Write-RunLog ("Klei HealthCheck 返回异常：HTTP {0}，内容：{1}" -f $r.StatusCode, ($body.Trim() -replace '\s+', ' ')) 'WARN'
@@ -104,7 +104,7 @@ function Wait-DSTProcess {
         $procs = Get-DSTProcesses
         foreach ($p in $procs) {
             try {
-                if ($p.StartTime -ge $NotBefore.AddSeconds(-10)) {
+                if ($p.StartTime -ge $NotBefore) {
                     Write-RunLog ("检测到 DST 进程：{0}.exe (PID {1})" -f $p.ProcessName, $p.Id) 'OK'
                     return $p
                 }
@@ -181,6 +181,84 @@ function Wait-KleiLogin {
     return $false
 }
 
+
+function Read-DSTInventory {
+    param([string]$Path)
+    try {
+        $file = Get-Item -LiteralPath $Path -ErrorAction Stop
+        $data = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        if ($data.Error -or -not $data.UserID -or $null -eq $data.Items) { return }
+        $items = @{}
+        foreach ($item in $data.Items) {
+            # 排除没有实例 ID 的默认物品，允许多件同名皮肤。
+            if ($item.ItemID -and $item.ItemType) { $items[[string]$item.ItemID] = $item }
+        }
+        [pscustomobject]@{ User = $data.UserID; Items = $items; Written = $file.LastWriteTime }
+    } catch {
+        # 客户端可能正在重写缓存，轮询时再读。不要输出含账号数据的 JSON。
+        return
+    }
+}
+
+function Get-DSTInventoryBaseline {
+    $baseline = @{}
+    $pattern = Join-Path (Split-Path $ClientLog) '*\client_save\inventory_cache_prod'
+    foreach ($file in (Get-ChildItem -Path $pattern -File -ErrorAction SilentlyContinue)) {
+        $snapshot = Read-DSTInventory $file.FullName
+        if ($snapshot) { $baseline[$file.FullName] = $snapshot }
+    }
+    return $baseline
+}
+
+function Get-NewDSTItems {
+    param($Before, $After, [datetime]$Since)
+    if (-not $Before -or -not $After -or $Before.User -cne $After.User -or
+        $After.Written -lt $Since -or $After.Written -le $Before.Written) { return }
+    $start = ([datetimeoffset]$Since).ToUnixTimeSeconds()
+    $end = [datetimeoffset]::Now.ToUnixTimeSeconds() + 5
+    foreach ($key in $After.Items.Keys) {
+        $item = $After.Items[$key]
+        if (-not $Before.Items.ContainsKey($key) -and
+            [double]$item.Modified -ge $start -and [double]$item.Modified -le $end) {
+            $item
+        }
+    }
+}
+
+function Wait-DSTInventoryChange {
+    param([hashtable]$Baseline, [datetime]$Since, [datetime]$LaunchTime, [int]$TimeoutSeconds)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $path = $null
+    $synced = $false
+    do {
+        if (-not $path) {
+            # 只使用本轮登录日志对应的存档目录，不靠“最新文件”猜账号。
+            $tail = Get-ClientLogTail
+            if ($tail -match 'saved APP:Klei//DoNotStarveTogether/(\d+)/client_save/inventory_cache_prod\b') {
+                $path = Join-Path (Split-Path $ClientLog) ($Matches[1] + '\client_save\inventory_cache_prod')
+                if (-not $Baseline.ContainsKey($path)) {
+                    Write-RunLog '该账号没有可用的启动前库存，无法验证本次新增。' 'WARN'
+                    return
+                }
+            }
+        }
+        if ($path) {
+            $after = Read-DSTInventory $path
+            if ($after -and $after.Written -ge $LaunchTime -and $after.User -ceq $Baseline[$path].User) {
+                $synced = $true
+                $newItems = @(Get-NewDSTItems $Baseline[$path] $after $Since)
+                if ($newItems.Count) { return $newItems }
+            }
+        }
+        if ((Get-Date) -ge $deadline) { break }
+        Start-Sleep -Seconds 2
+    } while ($true)
+    if ($synced) {
+        Write-RunLog '库存已同步，未发现本轮新增物品。可能已领过或尚未刷新。' 'WARN'
+    } else {
+        Write-RunLog '未取得本轮登录对应的有效库存快照。' 'WARN'
+    }
+}
 
 function Initialize-BackgroundInputApi {
     if ('DSTBackgroundInput.NativeMethods' -as [type]) { return $true }
@@ -336,8 +414,9 @@ try {
 
     Write-RunLog '========== DST 每日登录礼物自动领取开始 =========='
 
-    if ((Test-Path -LiteralPath $SuccessMarker) -and -not $Force) {
-        Write-RunLog '今天已经记录过一次成功登录，跳过重复启动。' 'OK'
+    if (-not $Force -and (Test-Path -LiteralPath $SuccessMarker) -and
+        (Select-String -LiteralPath $SuccessMarker -Pattern '^InventoryVerified: .+' -Quiet -Encoding UTF8)) {
+        Write-RunLog '今天已验证过库存新增，跳过重复启动。' 'OK'
         exit 0
     }
 
@@ -348,10 +427,20 @@ try {
         exit 0
     }
 
+    # 保留首次快照，以便重试时识别上次退出后才同步的物品。
+    $baseline = Get-DSTInventoryBaseline
+    $runStart = Get-Date
+    if (-not $baseline.Count) {
+        Write-RunLog '未读到启动前的有效库存，本轮无法确认到账。' 'WARN'
+    }
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         Write-RunLog ("第 {0}/{1} 次尝试。" -f $attempt, $MaxAttempts)
         [void](Test-KleiHealth)
 
+        if (@(Get-DSTProcesses).Count) {
+            Write-RunLog '发现其他 DST 实例，停止自动化以免影响游戏。' 'WARN'
+            exit 5
+        }
         $launchTime = Get-Date
         if (-not (Start-DST)) {
             Write-RunLog '无法启动 Steam/DST。' 'ERROR'
@@ -380,24 +469,27 @@ try {
             Start-Sleep -Seconds $MainMenuSettleSeconds
 
             $spaceSent = Send-DSTSpaceKey -ProcessId $proc.Id -TimeoutSeconds $WindowMessageTimeoutSeconds
-            if ($spaceSent) {
-                Write-RunLog ("空格键已发送，再等待 {0} 秒用于礼物开启动画/库存同步。" -f $RewardOpenWaitSeconds)
-                Start-Sleep -Seconds $RewardOpenWaitSeconds
-
-                # 只有脚本启动的这个 PID 才会被关闭。
-                Stop-OurDST -ProcessId $proc.Id
-
-                $markerText = "{0}`r`nKlei online login detected and one SPACE key was posted directly to the DST window in background.`r`n" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+            if (-not $spaceSent) {
+                Write-RunLog '后台按键失败，仍检查登录时是否已发放物品。' 'WARN'
+            }
+            Write-RunLog ("等待 {0} 秒让游戏同步库存，再核对新增物品。" -f $RewardOpenWaitSeconds)
+            Start-Sleep -Seconds $RewardOpenWaitSeconds
+            Stop-OurDST -ProcessId $proc.Id
+            $newItems = @(Wait-DSTInventoryChange -Baseline $baseline -Since $runStart -LaunchTime $launchTime -TimeoutSeconds 6)
+            if ($newItems.Count) {
+                $names = ($newItems | ForEach-Object {
+                    $when = [datetimeoffset]::FromUnixTimeSeconds([long][math]::Floor([double]$_.Modified)).LocalDateTime
+                    '{0} ({1:yyyy-MM-dd HH:mm:ss})' -f $_.ItemType, $when
+                }) -join ', '
+                $markerText = 'InventoryVerified: {0}' -f $names
                 Set-Content -LiteralPath $SuccessMarker -Value $markerText -Encoding UTF8
-                Write-RunLog '自动打开礼物流程完成，并写入今日成功标记。' 'OK'
+                Write-RunLog ("已验证库存新增：{0}。已写入今日标记。" -f $names) 'OK'
                 exit 0
             }
-
-            Write-RunLog 'Klei 登录成功，但后台发送空格键失败；本次不记为成功。' 'ERROR'
+            Write-RunLog '本次未确认到账，不写成功标记。' 'WARN'
+        } else {
+            Stop-OurDST -ProcessId $proc.Id
         }
-
-        # 本次是脚本启动的实例，失败后关闭再重试。
-        Stop-OurDST -ProcessId $proc.Id
 
         if ($attempt -lt $MaxAttempts) {
             Write-RunLog ("本次自动领取未完成，{0} 分钟后重试。" -f $RetryDelayMinutes) 'WARN'
@@ -405,7 +497,7 @@ try {
         }
     }
 
-    Write-RunLog '所有尝试均失败。请查看本日日志与 DST client_log.txt。' 'ERROR'
+    Write-RunLog '所有尝试结束，未能确认库存新增。请查看本日日志与 DST client_log.txt。' 'ERROR'
     exit 4
 }
 finally {
